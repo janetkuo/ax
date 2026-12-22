@@ -58,8 +58,10 @@ type Server struct {
 	v1alpha1.UnimplementedAXServer
 	store       store.Store
 	locker      lock.Locker
-	taskManager *controller.TaskManager
-	workspaces  *controller.WorkspaceManager
+	taskManager TaskRuntime
+	// statusReader reads live sandbox status for non-Substrate runtimes.
+	statusReader TaskStatusReader
+	workspaces   *controller.WorkspaceManager
 	// substrate is the taskManager's client. It is read for the parts of a
 	// task's status owned by its actor, which the store never holds.
 	substrate  *substrate.Client
@@ -441,6 +443,8 @@ func substrateError(err error, msg string) error {
 	switch {
 	case errors.Is(err, controller.ErrActorNotFound):
 		code = codes.FailedPrecondition
+	case errors.Is(err, ErrUnsupported):
+		code = codes.FailedPrecondition
 	case substrate.IsTransientError(err):
 		code = codes.Unavailable
 	}
@@ -496,6 +500,10 @@ func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset i
 	tasks, err := s.store.ListTasks(ctx, atespace, limit, offset)
 	if err != nil {
 		return tasks, err
+	}
+	if s.statusReader != nil {
+		s.applyRuntimeStatuses(ctx, tasks)
+		return tasks, nil
 	}
 	byAtespace := make(map[string][]*v1alpha1.Task)
 	for _, t := range tasks {
@@ -601,6 +609,11 @@ func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 
 // applyActor fills in the Substrate-owned status of task from its actor.
 func (s *Server) applyActor(ctx context.Context, task *v1alpha1.Task) {
+	if s.statusReader != nil {
+		st, err := s.statusReader.GetStatus(ctx, task.GetMetadata().GetAtespace(), task.GetMetadata().GetName())
+		setRuntimeStatus(task, st, err)
+		return
+	}
 	actor, err := s.substrate.GetActor(ctx, task.GetMetadata().GetAtespace(), task.GetMetadata().GetName())
 	if status.Code(err) == codes.NotFound {
 		actor, err = nil, nil
