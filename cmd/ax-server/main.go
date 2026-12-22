@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/ax/internal/agentsandbox"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/defaultagent"
 	"github.com/google/ax/internal/server"
@@ -78,6 +79,11 @@ func main() {
 		routerURL            string
 		runnerVolumeImage    string
 		uniharnessImage      string
+		runtimeName          string
+		sandboxWorkspaceSize string
+		kubeAPIServerURL     string
+		kubeTokenFile        string
+		kubeCAFile           string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -92,6 +98,11 @@ func main() {
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.StringVar(&uniharnessImage, "uniharness-image", "", "Digest-pinned uniharness image (Dockerfile.uniharness) to run AgentService sessions in Tasks (env: AX_UNIHARNESS_IMAGE)")
+	flag.StringVar(&runtimeName, "runtime", runtimeSubstrate, "Task runtime backend: substrate or agent-sandbox (env: AX_RUNTIME)")
+	flag.StringVar(&sandboxWorkspaceSize, "agent-sandbox-workspace-size", agentsandbox.DefaultWorkspaceSize, "Size of the /workspace PersistentVolumeClaim when --runtime=agent-sandbox")
+	flag.StringVar(&kubeAPIServerURL, "kube-apiserver-url", "", "Kubernetes API server base URL for --runtime=agent-sandbox (defaults to in-cluster config)")
+	flag.StringVar(&kubeTokenFile, "kube-token-file", "", "Path to bearer token file for --runtime=agent-sandbox (defaults to in-cluster ServiceAccount token)")
+	flag.StringVar(&kubeCAFile, "kube-ca-file", "", "Path to CA PEM file for --runtime=agent-sandbox (defaults to in-cluster ServiceAccount CA)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -109,10 +120,25 @@ func main() {
 	if envImage := os.Getenv("AX_UNIHARNESS_IMAGE"); envImage != "" {
 		uniharnessImage = envImage
 	}
+	if envRuntime := os.Getenv("AX_RUNTIME"); envRuntime != "" {
+		runtimeName = envRuntime
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
 
+	if err := validateRuntime(runtimeName); err != nil {
+		slog.Error("invalid runtime", "error", err)
+		os.Exit(1)
+	}
+	if runtimeName == runtimeAgentSandbox {
+		if err := agentsandbox.ValidateWorkspaceSize(sandboxWorkspaceSize); err != nil {
+			slog.Error("invalid agent-sandbox workspace size", "error", err)
+			os.Exit(1)
+		}
+		// Ignore Substrate router-url flag validation in agent-sandbox mode.
+		routerURL = flag.Lookup("router-url").DefValue
+	}
 	if err := validateRunnerVolumeImage(runnerVolumeImage); err != nil {
 		slog.Error("invalid runner volume image", "error", err)
 		os.Exit(1)
@@ -162,6 +188,22 @@ func main() {
 		os.Exit(1)
 	}
 	defer backend.Close()
+
+	if runtimeName == runtimeAgentSandbox {
+		if err := runAgentSandboxServer(backend, tel, agentSandboxConfig{
+			listenAddr:        listenAddr,
+			metricsAddr:       metricsAddr,
+			runnerVolumeImage: runnerVolumeImage,
+			workspaceSize:     sandboxWorkspaceSize,
+			kubeAPIServerURL:  kubeAPIServerURL,
+			kubeTokenFile:     kubeTokenFile,
+			kubeCAFile:        kubeCAFile,
+		}); err != nil {
+			slog.Error("initializing agent-sandbox server", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	subClient, err := substrate.NewClientWithOptions(substrate.ClientOptions{
 		Target:      substrateEndpoint,
